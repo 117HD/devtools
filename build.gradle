@@ -1,6 +1,76 @@
 import org.gradle.internal.os.OperatingSystem
 
+apply plugin: 'jvm-toolchains'
+
+def java11 = JavaLanguageVersion.of(11)
+def java11Launcher = javaToolchains.launcherFor { languageVersion = java11 }
+def java11Home = java11Launcher.get().metadata.installationPath.asFile.absolutePath
+
+// Build the local rlawt submodule and substitute it for the published net.runelite:rlawt
+def currentOs = OperatingSystem.current()
+def rlawtOs = currentOs.isWindows() ? 'windows' : (currentOs.isMacOsX() ? 'macos' : 'linux')
+def rlawtArch = System.getProperty('os.arch')
+def rlawtNative = rlawtOs == 'windows' ? 'rlawt.dll' : (rlawtOs == 'macos' ? 'librlawt.dylib' : 'librlawt.so')
+def rlawtCmakeDir = rootProject.file('Tools/rlawt/build/cmake')
+def rlawtNativeFile = new File(rlawtCmakeDir, rlawtOs == 'windows' ? "Release/$rlawtNative" : rlawtNative)
+
+project(':Tools:rlawt') {
+	apply plugin: 'java-library'
+
+	java {
+		toolchain {
+			languageVersion = java11
+		}
+	}
+	sourceSets.main.java.srcDirs = [projectDir]
+	sourceSets.main.java.exclude 'build/**'
+
+	tasks.register('cmakeConfigure', Exec) {
+		def args = ['cmake', '-S', projectDir.absolutePath, '-B', rlawtCmakeDir.absolutePath,
+			"-DJAVA_HOME=${java11Home}"]
+		if (currentOs.isWindows()) {
+			args += '-A' + (rlawtArch == 'x86' ? 'Win32' : (rlawtArch == 'aarch64' ? 'ARM64' : 'x64'))
+		}
+		commandLine args
+		inputs.files fileTree(projectDir) { exclude 'build/**' }
+		inputs.property 'javaHome', java11Home
+		outputs.dir rlawtCmakeDir
+		doFirst {
+			// find_package(JNI) caches headers/libs, so drop the cache to pick up the Java 11 JDK
+			new File(rlawtCmakeDir, 'CMakeCache.txt').delete()
+		}
+	}
+
+	tasks.register('cmakeBuild', Exec) {
+		dependsOn 'cmakeConfigure'
+		commandLine 'cmake', '--build', rlawtCmakeDir.absolutePath, '--config', 'Release'
+		inputs.files fileTree(projectDir) { exclude 'build/**' }
+		outputs.file rlawtNativeFile
+	}
+
+	tasks.named('jar', Jar) {
+		dependsOn 'cmakeBuild'
+		from(rlawtNativeFile) {
+			into "net/runelite/rlawt/${rlawtOs}-${rlawtArch}"
+		}
+	}
+}
+
 project(':RLHD') {
+	plugins.withId('java') {
+		java {
+			toolchain {
+				languageVersion = java11
+			}
+		}
+	}
+
+	configurations.configureEach {
+		resolutionStrategy.dependencySubstitution {
+			substitute module('net.runelite:rlawt') using project(':Tools:rlawt')
+		}
+	}
+
 	afterEvaluate { Project rlhd ->
 		rlhd.apply from: rootProject.file('Tools/Dev/build.gradle')
 
@@ -10,6 +80,7 @@ project(':RLHD') {
 			classpath = rlhd.sourceSets.developer.runtimeClasspath
 			mainClass = 'rs117.hd.DeveloperPluginTest'
 			workingDir = rlhd.projectDir
+			javaLauncher = java11Launcher
 			systemProperty 'rlhd.model-exports-path', rootProject.file('model-exports').absolutePath
 		}
 
@@ -22,9 +93,9 @@ project(':RLHD') {
 			mainClass = 'rs117.hd.DeveloperPluginTest'
 			workingDir = rlhd.projectDir
 			systemProperty 'rlhd.model-exports-path', rootProject.file('model-exports').absolutePath
+			javaLauncher = java11Launcher
 			jvmArgs '-ea', '-Xmx768M', '--add-opens=java.desktop/com.apple.eawt=ALL-UNNAMED'
 			args '--developer-mode', '--debug', '--disable-telemetry'
-			systemProperty 'runelite.rlawtpath', rootProject.file('Tools/rlawt/build/librlawt.so').absolutePath
 			environment 'LD_PRELOAD', '/usr/lib/librenderdoc.so'
 		}
 	}
